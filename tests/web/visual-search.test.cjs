@@ -13,6 +13,7 @@ function harness(options = {}) {
     const elements = new Map();
     const requests = [];
     const ajaxCalls = [];
+    const fetchCalls = [];
     const listeners = {};
     const classes = () => ({ toggle() {} });
     const status = { textContent: '', classList: classes() };
@@ -39,13 +40,19 @@ function harness(options = {}) {
         clearInterval: (id) => timers.delete(id),
         addEventListener() {},
         getComputedStyle: (el) => el.style,
-        playbackManager: options.manager
+        playbackManager: options.manager,
+        fetch: async (url, request) => {
+            fetchCalls.push({ url, request });
+            if (options.fetchError) return { ok: false, status: 415, statusText: 'Unsupported Media Type', text: async () => '' };
+            return { ok: true, json: async () => ({ Results: [] }) };
+        }
     };
     const ApiClient = {
         serverId: () => 'server-1',
         deviceId: () => 'browser-1',
         getCurrentUserId: () => 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
         isWebSocketOpen: () => options.ws !== false,
+        setRequestHeaders: (headers) => { headers.Authorization = 'MediaBrowser Token="test-token"'; },
         getUrl: (route, params) => 'http://jellyfin.test/' + route + (params ? '?' + new URLSearchParams(params) : ''),
         getJSON: async (url) => {
             requests.push({ method: 'GET', url });
@@ -83,7 +90,7 @@ function harness(options = {}) {
         }
         now = target;
     }
-    return { api: window.testApi, window, document, status, panel, launcher, requests, ajaxCalls, advance, listeners,
+    return { api: window.testApi, window, document, status, panel, launcher, requests, ajaxCalls, fetchCalls, advance, listeners,
         player: (visible) => {
             playerElements = [{ closest: () => null, style: { display: visible ? 'block' : 'none', visibility: 'visible' }, getClientRects: () => visible ? [{}] : [] }];
         }
@@ -92,20 +99,29 @@ function harness(options = {}) {
 
 const item = { ItemId: 'video-1', BestFrame: { TimestampMs: 42000 } };
 
-test('image search sends multipart image, library scope, and result limit', async () => {
+test('image search uses native multipart fetch, Jellyfin authorization, and never overrides the boundary header', async () => {
     const h = harness();
     const image = { name: 'query.png', type: 'image/png', size: 12 };
     await h.api.API.searchImage(image, ['library-1', 'library-2'], 17);
-    const request = h.ajaxCalls[0];
-    assert.equal(new URL(request.url).pathname, '/VisualSearch/Search/Image');
-    assert.equal(request.processData, false);
-    assert.equal(request.contentType, false);
-    assert.deepEqual(request.data.values, [
+    const { url, request } = h.fetchCalls[0];
+    assert.equal(new URL(url).pathname, '/VisualSearch/Search/Image');
+    assert.equal(request.method, 'POST');
+    assert.equal(request.credentials, 'same-origin');
+    assert.equal(request.headers.Authorization, 'MediaBrowser Token="test-token"');
+    assert.equal(request.headers.Accept, 'application/json');
+    assert.equal(Object.keys(request.headers).some((name) => name.toLowerCase() === 'content-type'), false);
+    assert.deepEqual(request.body.values, [
         ['image', image, 'query.png'],
         ['libraryIds', 'library-1', undefined],
         ['libraryIds', 'library-2', undefined],
         ['limit', '17', undefined]
     ]);
+    assert.equal(h.ajaxCalls.length, 0);
+});
+
+test('image search preserves HTTP error response details for the existing error handler', async () => {
+    const h = harness({ fetchError: true });
+    await assert.rejects(h.api.API.searchImage({ name: 'x.png' }, [], 10), (error) => error.status === 415 && error.statusText === 'Unsupported Media Type');
 });
 
 test('image search is available without a text query and paste support is wired', () => {

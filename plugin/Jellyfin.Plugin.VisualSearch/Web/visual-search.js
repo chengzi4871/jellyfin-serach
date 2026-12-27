@@ -71,7 +71,17 @@
         data.append('image', image, image.name || 'query-image');
         (libraryIds || []).forEach(function (id) { data.append('libraryIds', id); });
         data.append('limit', String(limit || settings.resultLimit || 30));
-        return ApiClient.ajax({ type: 'POST', url: ApiClient.getUrl('VisualSearch/Search/Image'), data: data, processData: false, contentType: false, dataType: 'json' });
+        var headers = { Accept: 'application/json' };
+        ApiClient.setRequestHeaders(headers);
+        return window.fetch(ApiClient.getUrl('VisualSearch/Search/Image'), {
+            method: 'POST',
+            headers: headers,
+            body: data,
+            credentials: 'same-origin'
+        }).then(function (response) {
+            if (!response.ok) return Promise.reject(response);
+            return response.json();
+        });
     };
     API.presets = function () { return ApiClient.getJSON(ApiClient.getUrl('VisualSearch/SearchPresets')); };
     API.health = function () { return ApiClient.getJSON(ApiClient.getUrl('VisualSearch/Health')); };
