@@ -9,6 +9,7 @@ using System.IO;
 using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Trickplay;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -255,6 +256,114 @@ public sealed class VisualSearchController : ControllerBase
             // server errors, never user configuration errors. Keep the full
             // exception and stack trace in Jellyfin logs for diagnosis.
             _logger.LogError(ex, "Visual search failed for query {Query}", request.Query);
+            return StatusCode(500, new { status = "error", stage = "search", message = ex.Message });
+        }
+    }
+
+    [HttpPost("Search/Image")]
+    [Consumes("multipart/form-data")]
+    [RequestSizeLimit(ImageSearchInput.MaxBytes + 65536)]
+    [RequestFormLimits(MultipartBodyLengthLimit = ImageSearchInput.MaxBytes + 65536)]
+    public async Task<ActionResult<SearchResponse>> SearchImage(
+        [FromForm] IFormFile? image,
+        [FromForm] string[]? libraryIds,
+        [FromForm] int limit,
+        CancellationToken cancellationToken)
+    {
+        if (image is null || image.Length == 0) return BadRequest(new { message = "An image is required." });
+        if (image.Length > ImageSearchInput.MaxBytes) return BadRequest(new { message = "Image must be 10 MB or smaller." });
+
+        await using var stream = new MemoryStream((int)image.Length);
+        await image.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
+        var imageBytes = stream.ToArray();
+        if (!ImageSearchInput.TryValidate(imageBytes, out var validationError))
+            return BadRequest(new { message = validationError });
+
+        try
+        {
+            var started = DateTime.UtcNow;
+            var configuration = Plugin.Instance?.Configuration ?? new PluginConfiguration();
+            var resultLimit = Math.Clamp(limit > 0 ? limit : configuration.SearchResultLimit, 1, 100);
+            var candidateLimit = Math.Clamp(configuration.GetEffectiveSearchCandidateLimit(), 30, 2000);
+            var groupSize = Math.Clamp(configuration.GetEffectiveMaxFramesPerVideo(), 1, 100);
+            var hnswEf = configuration.GetEffectiveSearchHnswEf();
+            var exact = configuration.SearchExact;
+            var vector = await _client.EmbedImageAsync(imageBytes, cancellationToken).ConfigureAwait(false);
+            var framesTask = _client.SearchGroupedAsync(vector, "jellyfin_video_frames", candidateLimit, groupSize, cancellationToken, libraryIds, hnswEf, exact);
+            var coversTask = _client.SearchGroupedOptionalAsync(vector, "jellyfin_video_covers", candidateLimit, 1, cancellationToken, libraryIds, hnswEf, exact);
+            await Task.WhenAll(framesTask, coversTask).ConfigureAwait(false);
+
+            var frameHits = NormalizeHits((await framesTask.ConfigureAwait(false)).SelectMany(x => x.Hits).ToArray());
+            var coverHits = NormalizeHits((await coversTask.ConfigureAwait(false)).SelectMany(x => x.Hits).ToArray());
+            var frameGroups = frameHits.GroupBy(x => x.Hit.ItemId).ToDictionary(x => x.Key, x => x.OrderByDescending(y => y.NormalizedScore).ToList());
+            var coverGroups = coverHits.GroupBy(x => x.Hit.ItemId).ToDictionary(x => x.Key, x => x.OrderByDescending(y => y.NormalizedScore).ToList());
+            var candidateIds = frameGroups.Keys.Concat(coverGroups.Keys).Distinct(StringComparer.Ordinal);
+            var userId = GetUserId();
+            var results = candidateIds.Select(itemId =>
+            {
+                frameGroups.TryGetValue(itemId, out var frames);
+                coverGroups.TryGetValue(itemId, out var covers);
+                var hasFrames = frames is { Count: > 0 };
+                var hasCover = !hasFrames && covers is { Count: > 0 };
+                if (!hasFrames && !hasCover) return null;
+
+                var visualScore = hasFrames ? AggregateVisualScore(frames!) : covers![0].NormalizedScore;
+                var rawVisualScore = hasFrames ? AggregateProviderVisualScore(frames!) : covers![0].Hit.Score;
+                var best = hasFrames ? frames![0].Hit : null;
+                var frame = best is null ? null : new BestFrame(
+                    best.Payload.TryGetProperty("frameIndex", out var frameIndex) ? frameIndex.GetInt32() : 0,
+                    best.Payload.TryGetProperty("timestampMs", out var timestamp) ? timestamp.GetInt64() : 0,
+                    best.Score);
+                if (!Guid.TryParse(itemId, out var id)) return null;
+                var item = _libraryManager.GetItemById<MediaBrowser.Controller.Entities.Video>(id, userId);
+                if (item is null) return null;
+                return new SearchResult(itemId, item.Name, visualScore, visualScore, null, frame)
+                {
+                    RunTimeTicks = item.RunTimeTicks,
+                    Type = "Video",
+                    HasVisualMatch = true,
+                    HasTitleMatch = false,
+                    MatchKind = "visual",
+                    VisualSource = hasFrames ? "trickplay" : "primary_cover",
+                    RawVisualScore = rawVisualScore
+                };
+            }).Where(x => x is not null)
+                .Cast<SearchResult>()
+                .OrderByDescending(x => x.Score)
+                .ThenBy(x => x.ItemId, StringComparer.OrdinalIgnoreCase)
+                .Take(resultLimit)
+                .ToArray();
+
+            return Ok(new SearchResponse("图片查询", results, (long)(DateTime.UtcNow - started).TotalMilliseconds)
+            {
+                PresetId = "visual",
+                PresetName = "图片相似度",
+                ResultLimit = resultLimit,
+                CandidateCount = results.Length,
+                CandidatePoolLimit = candidateLimit
+            });
+        }
+        catch (TaskCanceledException ex)
+        {
+            return StatusCode(504, new { status = "timeout", stage = "search", message = ex.Message });
+        }
+        catch (VisualSearchConfigurationException ex)
+        {
+            return BadRequest(new { status = "error", stage = "configuration", message = ex.Message });
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.LogWarning(ex, "Image visual search remote request failed");
+            return StatusCode(503, new { status = "error", stage = ex.Message.Contains("Qdrant", StringComparison.OrdinalIgnoreCase) ? "qdrant" : "cloud", message = ex.Message });
+        }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogError(ex, "Image visual search provider returned invalid data");
+            return StatusCode(502, new { status = "error", stage = "cloud", message = ex.Message });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Image visual search failed");
             return StatusCode(500, new { status = "error", stage = "search", message = ex.Message });
         }
     }

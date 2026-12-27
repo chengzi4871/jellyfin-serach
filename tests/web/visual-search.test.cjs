@@ -12,6 +12,7 @@ function harness(options = {}) {
     const timers = new Map();
     const elements = new Map();
     const requests = [];
+    const ajaxCalls = [];
     const listeners = {};
     const classes = () => ({ toggle() {} });
     const status = { textContent: '', classList: classes() };
@@ -52,6 +53,7 @@ function harness(options = {}) {
         },
         ajax: async (request) => {
             requests.push({ method: request.type, url: request.url });
+            ajaxCalls.push(request);
             if (options.reject) throw new Error('HTTP 403 permission denied');
             if (options.onPlay) options.onPlay(window);
         }
@@ -63,8 +65,12 @@ function harness(options = {}) {
         addEventListener: (name, fn) => { listeners[name] = fn; }
     };
     class Clock extends Date { static now() { return now; } }
-    const instrumented = source.replace(/\}\)\(\);\s*$/, 'window.testApi = {playResults, queueResults, sendSessionPlayback, suspendPanelForPlayback, checkPlaybackRouteReturn, isPlayerVisible, openPanel};\n})();');
-    vm.runInNewContext(instrumented, { window, document, ApiClient, Date: Clock, console: { error() {}, warn() {} }, URLSearchParams });
+    const instrumented = source.replace(/\}\)\(\);\s*$/, 'window.testApi = {API, playResults, queueResults, sendSessionPlayback, suspendPanelForPlayback, checkPlaybackRouteReturn, isPlayerVisible, openPanel};\n})();');
+    class TestFormData {
+        constructor() { this.values = []; }
+        append(name, value, filename) { this.values.push([name, value, filename]); }
+    }
+    vm.runInNewContext(instrumented, { window, document, ApiClient, Date: Clock, FormData: TestFormData, console: { error() {}, warn() {} }, URLSearchParams });
     function advance(milliseconds) {
         const target = now + milliseconds;
         while (true) {
@@ -77,7 +83,7 @@ function harness(options = {}) {
         }
         now = target;
     }
-    return { api: window.testApi, window, document, status, panel, launcher, requests, advance, listeners,
+    return { api: window.testApi, window, document, status, panel, launcher, requests, ajaxCalls, advance, listeners,
         player: (visible) => {
             playerElements = [{ closest: () => null, style: { display: visible ? 'block' : 'none', visibility: 'visible' }, getClientRects: () => visible ? [{}] : [] }];
         }
@@ -85,6 +91,28 @@ function harness(options = {}) {
 }
 
 const item = { ItemId: 'video-1', BestFrame: { TimestampMs: 42000 } };
+
+test('image search sends multipart image, library scope, and result limit', async () => {
+    const h = harness();
+    const image = { name: 'query.png', type: 'image/png', size: 12 };
+    await h.api.API.searchImage(image, ['library-1', 'library-2'], 17);
+    const request = h.ajaxCalls[0];
+    assert.equal(new URL(request.url).pathname, '/VisualSearch/Search/Image');
+    assert.equal(request.processData, false);
+    assert.equal(request.contentType, false);
+    assert.deepEqual(request.data.values, [
+        ['image', image, 'query.png'],
+        ['libraryIds', 'library-1', undefined],
+        ['libraryIds', 'library-2', undefined],
+        ['limit', '17', undefined]
+    ]);
+});
+
+test('image search is available without a text query and paste support is wired', () => {
+    assert.match(source, /data-jf-vs-image-file accept="image\/jpeg,image\/png,image\/webp"/);
+    assert.match(source, /panel\.addEventListener\('paste'/);
+    assert.match(source, /data-jf-vs-image-search/);
+});
 
 test('single play sends official self-session command with seek position and keeps results hidden during playback', async () => {
     const h = harness({ onPlay: (win) => { win.location.hash = '#!/video'; } });
